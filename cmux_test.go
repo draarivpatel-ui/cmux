@@ -745,6 +745,81 @@ func TestListenerCloseUnblocksPendingMatch(t *testing.T) {
 	}
 }
 
+func TestMatchedConnIsNotPending(t *testing.T) {
+	defer leakCheck(t)()
+	errCh := make(chan error, 1)
+	l, cleanup := testListener(t)
+	defer cleanup()
+
+	muxl := New(l)
+	matching := make(chan struct{})
+	match := make(chan struct{})
+	subl := muxl.Match(func(io.Reader) bool {
+		close(matching)
+		<-match
+		return true
+	})
+	go safeServe(errCh, muxl)
+
+	client, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	<-matching
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, _ := subl.Accept()
+		accepted <- c
+	}()
+
+	// Hold the lock so that the connection stays in m.conns if it is handed
+	// over before it is taken out.
+	m := muxl.(*cMux)
+	m.mu.Lock()
+	close(match)
+	select {
+	case c := <-accepted:
+		m.mu.Unlock()
+		_ = c.Close()
+		t.Fatal("sub-listener got a connection that Close can still close")
+	case <-time.After(100 * time.Millisecond):
+	}
+	m.mu.Unlock()
+
+	if c := <-accepted; c != nil {
+		_ = c.Close()
+	}
+}
+
+func TestCloseThenDial(t *testing.T) {
+	defer leakCheck(t)()
+	errCh := make(chan error, 1)
+	l, cleanup := testListener(t)
+	defer cleanup()
+
+	muxl := New(l)
+	muxl.Match(func(r io.Reader) bool {
+		_, _ = r.Read(make([]byte, 1))
+		return false
+	})
+	go safeServe(errCh, muxl)
+	muxl.Close()
+
+	client, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	_ = client.SetReadDeadline(time.Now().Add(time.Second))
+	_, err = client.Read(make([]byte, 1))
+	if ne, ok := err.(net.Error); err == nil || ok && ne.Timeout() {
+		t.Fatalf("connection made after Close stayed open: %v", err)
+	}
+}
+
 func TestClose(t *testing.T) {
 	defer leakCheck(t)()
 	errCh := make(chan error, 1)

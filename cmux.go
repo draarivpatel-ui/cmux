@@ -178,7 +178,11 @@ func (m *cMux) Serve() error {
 			continue
 		}
 
-		m.trackConn(c)
+		if !m.trackConn(c) {
+			// Close was called before this connection was tracked.
+			_ = c.Close()
+			continue
+		}
 		wg.Add(1)
 		go m.serve(c, m.donec, &wg)
 	}
@@ -196,6 +200,10 @@ func (m *cMux) serve(c net.Conn, donec <-chan struct{}, wg *sync.WaitGroup) {
 		for _, s := range sl.ss {
 			matched := s(muc.Conn, muc.startSniffing())
 			if matched {
+				if !m.untrackConn(c) {
+					// Closed by the shutdown while it was being matched.
+					return
+				}
 				muc.doneSniffing()
 				if m.readTimeout > noTimeout {
 					_ = c.SetReadDeadline(time.Time{})
@@ -222,16 +230,29 @@ func (m *cMux) Close() {
 	m.closePendingConns()
 }
 
-func (m *cMux) trackConn(c net.Conn) {
+// trackConn records c as pending. It reports false if the mux is already closed.
+func (m *cMux) trackConn(c net.Conn) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	select {
+	case <-m.donec:
+		return false
+	default:
+	}
 	m.conns[c] = struct{}{}
+	return true
 }
 
-func (m *cMux) untrackConn(c net.Conn) {
+// untrackConn takes c out of the pending connections. It reports false if
+// closePendingConns already did.
+func (m *cMux) untrackConn(c net.Conn) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	_, ok := m.conns[c]
 	delete(m.conns, c)
+	return ok
 }
 
 func (m *cMux) closePendingConns() {
